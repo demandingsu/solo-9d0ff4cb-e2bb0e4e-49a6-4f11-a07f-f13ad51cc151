@@ -1,0 +1,19 @@
+services:
+  exchange:
+    build: .
+    image: print-exchange:local
+    ports:
+      - "8000:8000"
+    environment:
+      # 签名密钥留空则首次启动生成并存入 SQLite；也可用环境变量固定（hex 编码）。
+      # 注意：未设置的变量会解析为空串，服务视同“未预置”，首次启动自行生成密钥对。
+      MANIFEST_PRIVATE_KEY: ${MANIFEST_PRIVATE_KEY:-}
+      MANIFEST_PUBLIC_KEY: ${MANIFEST_PUBLIC_KEY:-}
+      # /docs 演示用时间跳转接口；生产部署请设为 0。
+      EXCHANGE_DEMO_CLOCK: ${EXCHANGE_DEMO_CLOCK:-1}
+    volumes:
+      - exchange-data:/data
+    restart: unless-stopped
+
+volumes:
+  exchange-data:
