@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import os
 import uuid
+from contextlib import asynccontextmanager
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from fastapi import FastAPI, Query, Request
 
 from .admin import router as admin_router
+from .backfill import BackfillRunner
 from .business import ExchangeService
 from .clock import DemoClock, SystemClock
 from .errors import install_error_handlers
@@ -38,22 +40,14 @@ def create_app(
     demo_clock: bool | None = None,
     private_key_hex: str | None = None,
     public_key_hex: str | None = None,
+    auto_backfill: bool | None = None,
 ) -> FastAPI:
     if demo_clock is None:
         demo_clock = os.environ.get("EXCHANGE_DEMO_CLOCK", "0") == "1"
+    if auto_backfill is None:
+        auto_backfill = os.environ.get("EXCHANGE_AUTO_BACKFILL", "1") == "1"
     if clock is None:
         clock = DemoClock() if demo_clock else SystemClock()
-    app = FastAPI(
-        title="版画收藏证换证服务",
-        description=(
-            "展位在断网前按画号批量下载带签名的验号清单，凭清单、画号与证号离线核验收藏证。\n\n"
-            "换证流程：下载清单 → 挂失旧证 → 领取新证。\n"
-            "挂失后若有清单仍认旧证（清单尚未到期且条目含旧证号），暂不发新证，"
-            "返回这些清单的最晚到期时间；等待时间同时计入导出时仍有效的清单。\n"
-            "所有状态存于 SQLite，进程重启后不变。"
-        ),
-        version="1.0.0",
-    )
     store = Store(db_path or DEFAULT_DB)
     env_private = private_key_hex or os.environ.get("MANIFEST_PRIVATE_KEY", "").strip()
     env_public = public_key_hex or os.environ.get("MANIFEST_PUBLIC_KEY", "").strip()
@@ -70,10 +64,37 @@ def create_app(
         PRINTS, CERTIFICATES, clock.now_epoch(), env_private, env_public
     )
     service = ExchangeService(store, clock, private_key_hex, public_key_hex)
+    # 旧数据卷升级后的后台整理：分批回填条目索引，中断重启自动续跑。
+    backfill_runner = BackfillRunner(store)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        if auto_backfill:
+            backfill_runner.start()
+        try:
+            yield
+        finally:
+            backfill_runner.stop()
+
+    app = FastAPI(
+        title="版画收藏证换证服务",
+        description=(
+            "展位在断网前按画号批量下载带签名的验号清单，凭清单、画号与证号离线核验收藏证。\n\n"
+            "换证流程：下载清单 → 挂失旧证 → 领取新证。\n"
+            "挂失后若有清单仍认旧证（清单尚未到期且条目含旧证号），暂不发新证，"
+            "返回这些清单的最晚到期时间；等待时间同时计入导出时仍有效的清单。\n"
+            "柜台按旧证号直接查条目索引定位等待清单，空清单自动跳过；"
+            "旧数据卷由后台分批整理，整理期间查证、领证不受影响。\n"
+            "所有状态存于 SQLite，进程重启后不变。"
+        ),
+        version="1.1.0",
+        lifespan=lifespan,
+    )
     app.state.store = store
     app.state.service = service
     app.state.clock = clock
     app.state.public_key = public_key_hex
+    app.state.backfill_runner = backfill_runner
     # 演示时钟只在显式开启时可用；生产环境为 None，管理接口返回 404。
     app.state.demo_clock = clock if demo_clock and isinstance(clock, DemoClock) else None
     install_error_handlers(app)

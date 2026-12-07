@@ -52,7 +52,22 @@ CREATE TABLE IF NOT EXISTS manifests (
     items_json    TEXT NOT NULL,
     manifest_json TEXT NOT NULL
 );
+
+-- 按「旧证号」直接定位仍认它的清单，柜台查证/领证不再逐份翻 items_json。
+-- 一条 (manifest, cert) 只登记一次；空清单不产生任何条目，天然被跳过。
+CREATE TABLE IF NOT EXISTS manifest_entries (
+    manifest_id TEXT NOT NULL REFERENCES manifests(manifest_id),
+    print_no    TEXT NOT NULL,
+    cert_no     TEXT NOT NULL,
+    PRIMARY KEY (manifest_id, cert_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_manifest_entries_cert
+    ON manifest_entries(cert_no);
 """
+
+# 单批回填的清单条数：小批量提交，整理中断后最多重跑这一批。
+BACKFILL_BATCH_SIZE = 100
 
 
 class Store:
@@ -66,6 +81,7 @@ class Store:
         conn = self._connect()
         try:
             conn.executescript(SCHEMA)
+            self._migrate_legacy_schema(conn)
         finally:
             conn.close()
 
@@ -75,6 +91,18 @@ class Store:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
+
+    @staticmethod
+    def _migrate_legacy_schema(conn: sqlite3.Connection) -> None:
+        """旧数据卷原地升级：为旧版 manifests 表补 indexed 标记列。
+
+        已有数据行该列取 0（待回填）；新表由下方 ALTER 统一加上该列，
+        之后业务写入一律显式置 1。升级只动 schema，不改动任何旧清单内容，
+        旧清单签名与离线验号不受影响。
+        """
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(manifests)")}
+        if "indexed" not in cols:
+            conn.execute("ALTER TABLE manifests ADD COLUMN indexed INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -147,3 +175,70 @@ class Store:
         if row is None:
             raise KeyError(key)
         return str(row["value"])
+
+    # ---- 旧清单整理（回填条目索引）--------------------------------------
+
+    def backfill_batch(self, batch_size: int = BACKFILL_BATCH_SIZE) -> int:
+        """把一批旧清单的条目登记进 manifest_entries，并标记为已整理。
+
+        - 只处理 indexed=0 的旧清单；新清单写入时即登记并置 1，永远不会进到这里。
+        - 整批在一个写事务内提交：进程中断后本批整体回滚，重启自动续跑。
+        - ON CONFLICT DO NOTHING 保证重复回填也不会产生重复条目。
+        - 返回本批处理的清单条数；返回 0 表示整理完成。
+        """
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT manifest_id, print_no, items_json FROM manifests "
+                "WHERE indexed = 0 ORDER BY id LIMIT ?",
+                (batch_size,),
+            ).fetchall()
+            if not rows:
+                return 0
+            for row in rows:
+                # 空清单没有条目可登记，只做 indexed 标记，读路径自然跳过它。
+                entries = _extract_entries(row["items_json"])
+                conn.executemany(
+                    "INSERT INTO manifest_entries(manifest_id, print_no, cert_no) "
+                    "VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                    [
+                        (row["manifest_id"], item["print_no"], item["cert_no"])
+                        for item in entries
+                    ],
+                )
+                conn.execute(
+                    "UPDATE manifests SET indexed = 1 WHERE manifest_id = ?",
+                    (row["manifest_id"],),
+                )
+            return len(rows)
+
+    def backfill_status(self) -> dict:
+        """整理进度：总数、已整理数与待整理数（含空清单，空清单也会被标记）。"""
+
+        def read(conn: sqlite3.Connection):
+            total = conn.execute("SELECT COUNT(*) FROM manifests").fetchone()[0]
+            indexed = conn.execute(
+                "SELECT COUNT(*) FROM manifests WHERE indexed = 1"
+            ).fetchone()[0]
+            return total, indexed
+
+        total, indexed = self.read(read)
+        return {
+            "total_manifests": total,
+            "indexed_manifests": indexed,
+            "pending_manifests": total - indexed,
+        }
+
+
+def _extract_entries(items_json: str) -> list[dict]:
+    """从清单正文里抽出 (print_no, cert_no) 条目；容错空/异常正文。"""
+    import json
+
+    try:
+        items = json.loads(items_json)
+    except (ValueError, TypeError):
+        return []
+    return [
+        {"print_no": item.get("print_no", ""), "cert_no": item.get("cert_no", "")}
+        for item in items
+        if isinstance(item, dict) and item.get("cert_no")
+    ]

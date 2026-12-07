@@ -13,10 +13,13 @@ START = 1_800_000_000.0
 PRIV, PUB = new_keypair()
 
 
-def make_client(db_path, clock: FakeClock) -> TestClient:
+def make_client(db_path, clock: FakeClock, auto_backfill: bool = False) -> TestClient:
     app = create_app(
-        db_path=str(db_path), clock=clock,
-        private_key_hex=PRIV, public_key_hex=PUB,
+        db_path=str(db_path),
+        clock=clock,
+        private_key_hex=PRIV,
+        public_key_hex=PUB,
+        auto_backfill=auto_backfill,
     )
     return TestClient(app)
 
@@ -34,7 +37,9 @@ def client(tmp_path, clock):
 
 @pytest.fixture
 def new_client(tmp_path):
-    def factory(at: float = START):
-        return make_client(tmp_path / "state.db", FakeClock(at))
+    def factory(at: float = START, auto_backfill: bool = False):
+        return make_client(
+            tmp_path / "state.db", FakeClock(at), auto_backfill=auto_backfill
+        )
 
     return factory

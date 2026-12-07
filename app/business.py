@@ -63,20 +63,46 @@ class ExchangeService:
             for p in prints
         ]
 
-    @staticmethod
+    # ---- 等待清单：按旧证号直查，未整理部分兜底 --------------------------
+
     def _pinning_manifests(
-        rows: list[sqlite3.Row], cert_no: str, now: float
+        self, conn: sqlite3.Connection, print_no: str, cert_no: str, now: float
     ) -> list[sqlite3.Row]:
-        """仍未到期、且条目里仍含该证的清单。"""
-        pinning = []
-        for row in rows:
-            if row["expires_at"] <= now:
+        """返回仍未到期、且条目里仍含该证的全部清单。
+
+        主路径走 manifest_entries 索引，按证号直接定位，不再逐份翻看清单正文；
+        空清单没有条目，天然不会命中。对整理（回填）尚未覆盖的旧清单
+        （indexed=0）再做一次兜底扫描，保证整理期间一张仍有效的旧清单都不漏。
+        两路结果按 manifest_id 去重，并按到期时刻排序。
+        """
+        rows_by_id: dict[str, sqlite3.Row] = {}
+
+        # 主路径：条目索引直查（只看未到期清单）。
+        indexed = conn.execute(
+            "SELECT m.* FROM manifest_entries e "
+            "JOIN manifests m ON m.manifest_id = e.manifest_id "
+            "WHERE e.cert_no = ? AND m.expires_at > ?",
+            (cert_no, now),
+        ).fetchall()
+        for row in indexed:
+            rows_by_id[row["manifest_id"]] = row
+
+        # 兜底：后台整理尚未登记的旧清单（含大量空清单时也要逐条确认不漏）。
+        pending = conn.execute(
+            "SELECT * FROM manifests WHERE indexed = 0 AND print_no = ? "
+            "AND expires_at > ?",
+            (print_no, now),
+        ).fetchall()
+        for row in pending:
+            if row["manifest_id"] in rows_by_id:
                 continue
             if any(
-                i["cert_no"] == cert_no for i in json.loads(row["items_json"])
+                item.get("cert_no") == cert_no
+                for item in json.loads(row["items_json"])
             ):
-                pinning.append(row)
-        return pinning
+                rows_by_id[row["manifest_id"]] = row
+
+        return sorted(rows_by_id.values(), key=lambda r: (r["expires_at"], r["id"]))
 
     @staticmethod
     def _wait_info(rows: list[sqlite3.Row], now: float) -> ExchangeWaitInfo:
@@ -86,11 +112,6 @@ class ExchangeService:
             wait_seconds=max(0, int(latest - now + 0.999)),
             manifest_ids=[row["manifest_id"] for row in rows],
         )
-
-    @staticmethod
-    def _purge_expired_manifests(conn: sqlite3.Connection, now: float) -> None:
-        """过期清单再也不会有任何一方认它，直接清理。"""
-        conn.execute("DELETE FROM manifests WHERE expires_at <= ?", (now,))
 
     def certificate_view(self, cert_no: str) -> CertificateView:
         """导出与挂失同时发生时，仍认旧证的清单有效期也计入换证等待时间。"""
@@ -105,12 +126,9 @@ class ExchangeService:
             loss = conn.execute(
                 "SELECT * FROM loss_reports WHERE cert_no = ?", (cert_no,)
             ).fetchone()
-            # 所有未过期清单均参与等待时间计算，不看清单是在挂失前还是挂失后导出。
-            rows = conn.execute(
-                "SELECT * FROM manifests WHERE print_no = ? ORDER BY expires_at",
-                (cert["print_no"],),
-            ).fetchall()
-            pinning = self._pinning_manifests(rows, cert["cert_no"], now)
+            pinning = self._pinning_manifests(
+                conn, cert["print_no"], cert["cert_no"], now
+            )
             return cert, loss, pinning
 
         result = self.store.read(read)
@@ -147,11 +165,11 @@ class ExchangeService:
         """按画号批量导出清单；与挂失共用同一把写锁，二者不会交错。
 
         先校验全部画号再写入，任何画号不存在都整批拒绝，不留下半批清单。
+        新清单写入同时登记条目索引（indexed=1），柜台查证/领证可直接按证号定位。
         """
         now = self.now()
         issued: list[SignedManifest] = []
         with self.store.transaction() as conn:
-            self._purge_expired_manifests(conn, now)
             for print_no in print_nos:
                 if conn.execute(
                     "SELECT 1 FROM prints WHERE print_no = ?", (print_no,)
@@ -182,8 +200,8 @@ class ExchangeService:
                 expires_epoch = iso_to_epoch(signed.expires_at)
                 conn.execute(
                     "INSERT INTO manifests(manifest_id, booth_id, print_no, issued_at, "
-                    "expires_at, valid_seconds, items_json, manifest_json) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "expires_at, valid_seconds, items_json, manifest_json, indexed) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
                     (
                         manifest_id,
                         self.booth_id,
@@ -197,6 +215,12 @@ class ExchangeService:
                         ),
                         signed.model_dump_json(),
                     ),
+                )
+                # 同步登记条目索引：空清单不产生条目，等待查询自然跳过它。
+                conn.executemany(
+                    "INSERT INTO manifest_entries(manifest_id, print_no, cert_no) "
+                    "VALUES (?, ?, ?)",
+                    [(manifest_id, print_no, c["cert_no"]) for c in certs],
                 )
                 issued.append(signed)
         return issued
@@ -288,14 +312,13 @@ class ExchangeService:
                     claimed_at=to_iso(loss["claimed_at"]),
                     already_issued=True,
                 )
-            self._purge_expired_manifests(conn, now)
-            rows = conn.execute(
-                "SELECT * FROM manifests WHERE print_no = ? ORDER BY expires_at",
-                (cert["print_no"],),
-            ).fetchall()
-            pinning = self._pinning_manifests(rows, cert["cert_no"], now)
+            # 只按证号查「仍认旧证且未到期」的清单；不再删除任何清单，
+            # 尤其不会顺带清掉其他画的过期清单。
+            pinning = self._pinning_manifests(
+                conn, cert["print_no"], cert["cert_no"], now
+            )
             if pinning:
-                # 还有清单认旧证：暂不发证，返回最晚到期时间。
+                # 还有清单认旧证：暂不发证，返回全部等待清单编号与最晚到期时间。
                 return ClaimResponse(
                     old_cert_no=old_cert_no,
                     already_issued=False,

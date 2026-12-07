@@ -156,3 +156,17 @@ class ClockState(BaseModel):
 
 class ClockAdvanceRequest(BaseModel):
     seconds: float = Field(ge=0, le=7 * 24 * 3600, examples=[120])
+
+
+class BackfillStatus(BaseModel):
+    """旧清单条目索引的整理进度。"""
+
+    running: bool
+    total_manifests: int
+    indexed_manifests: int
+    pending_manifests: int
+
+
+class BackfillBatchRequest(BaseModel):
+    # 0 或省略表示一直整理到完；正数表示最多整理多少批（每批最多 100 张清单）。
+    max_batches: int = Field(0, ge=0, examples=[1])

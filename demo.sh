@@ -35,23 +35,28 @@ say "4. 柜台按旧证号挂失"
 curl -s -X POST "$BASE/api/loss-reports" -H 'content-type: application/json' \
   -d '{"cert_no":"C-001-A"}'; echo
 
-say "5. 挂失后新清单必去掉旧证"
+say "5. 挂失后新清单必去掉旧证（空清单不产生条目索引，等待查询自动跳过）"
 curl -s -X POST "$BASE/api/manifests" -H 'content-type: application/json' \
   -d '{"print_nos":["PR-001"],"valid_seconds":60}' \
   | python3 -I -c 'import json,sys; print([m["items"] for m in json.load(sys.stdin)["manifests"]])'
 
-say "6. 仍有人认旧证时领取：返回最晚到期时间"
+say "6. 仍有人认旧证时领取：按旧证号直查条目索引，返回全部等待清单编号与最晚到期时间"
 curl -s -X POST "$BASE/api/claims" -H 'content-type: application/json' \
-  -d '{"old_cert_no":"C-001-A"}'; echo
-curl -s "$BASE/api/certificates/C-001-A"; echo
+  -d '{"old_cert_no":"C-001-A"}' | python3 -I -m json.tool
+curl -s "$BASE/api/certificates/C-001-A" | python3 -I -m json.tool
 
-say "7. 没有任何清单认旧证时，当场领取（用 PR-004 演示）"
+say "7. 旧清单条目索引整理进度（新库导出即已登记，pending 为 0）"
+curl -s "$BASE/api/admin/backfill"; echo
+
+say "8. 没有任何清单认旧证时，当场领取（用 PR-004 演示）；不删除任何清单"
 curl -s -X POST "$BASE/api/loss-reports" -H 'content-type: application/json' \
   -d '{"cert_no":"C-004-A"}'; echo
 curl -s -X POST "$BASE/api/claims" -H 'content-type: application/json' \
   -d '{"old_cert_no":"C-004-A"}'; echo
+echo -n "领证后清单总数不变："
+curl -s "$BASE/api/admin/backfill" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["total_manifests"])'
 
-say "8. 重试挂失 / 领过证再来领 / 刷新清单"
+say "9. 重试挂失 / 领过证再来领（原号）/ 刷新清单"
 curl -s -X POST "$BASE/api/loss-reports" -H 'content-type: application/json' \
   -d '{"cert_no":"C-004-A"}'; echo
 NEW=$(curl -s -X POST "$BASE/api/claims" -H 'content-type: application/json' \
@@ -61,4 +66,4 @@ curl -s -X POST "$BASE/api/manifests" -H 'content-type: application/json' \
   | python3 -I -c 'import json,sys; print("新清单含新证:", [m["items"] for m in json.load(sys.stdin)["manifests"]])'
 echo "新证号：$NEW"
 
-say "完成。浏览器打开 $BASE/docs 可按接口逐条演示。"
+say "完成。浏览器打开 $BASE/docs 可按接口逐条演示（含 /api/admin/backfill 整理中断/续跑）。"

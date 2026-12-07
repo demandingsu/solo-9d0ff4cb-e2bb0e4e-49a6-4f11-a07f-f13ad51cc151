@@ -11,6 +11,8 @@ services:
       MANIFEST_PUBLIC_KEY: ${MANIFEST_PUBLIC_KEY:-}
       # /docs 演示用时间跳转接口；生产部署请设为 0。
       EXCHANGE_DEMO_CLOCK: ${EXCHANGE_DEMO_CLOCK:-1}
+      # 旧数据卷升级后是否后台分批整理条目索引（默认 1，中断重启自动续跑）。
+      EXCHANGE_AUTO_BACKFILL: ${EXCHANGE_AUTO_BACKFILL:-1}
     volumes:
       - exchange-data:/data
     restart: unless-stopped
